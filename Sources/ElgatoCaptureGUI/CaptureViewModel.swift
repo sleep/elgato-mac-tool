@@ -42,16 +42,19 @@ final class CaptureViewModel: ObservableObject {
     private var appNapActivity: NSObjectProtocol?
 
     // MARK: Reconnect state machine
-    /// UniqueID of the video device we were capturing from before a disconnect.
-    private var reconnectDeviceID: String?
-    /// UniqueID of the audio device that was selected at disconnect time. Saved
+    /// The video device we were capturing from before a disconnect.
+    private var reconnectIdentity: DeviceDiscovery.DeviceIdentity?
+    /// The audio device that was selected at disconnect time. Saved
     /// separately because the audio half of a USB capture device disconnects with
     /// its own uniqueID and may come back as a fresh AVCaptureDevice instance.
     /// Using a stale ref silently fails — the old bug where audio went mute after
     /// reconnect was caused by feeding a stale reference into AVCaptureDeviceInput.
-    private var reconnectAudioDeviceID: String?
+    private var reconnectAudioIdentity: DeviceDiscovery.DeviceIdentity?
     /// True while attemptReconnect is in progress (waiting or retrying).
     private var isReconnecting = false
+    /// Set while the reconnect machinery swaps in a replugged device, so the
+    /// selection callbacks don't treat a changed uniqueID as a user pick.
+    private var isApplyingReconnectedDevice = false
     /// Was the user actively capturing (vs preview-only) at disconnect time?
     /// Determines whether we restore to full capture or just to preview.
     private var wasCapturingAtDisconnect = false
@@ -192,15 +195,13 @@ final class CaptureViewModel: ObservableObject {
             if let settings = self.settings, settings.rememberLastDevice {
                 settings.lastDeviceUniqueID = newDevice?.uniqueID
             }
+            if self.isApplyingReconnectedDevice { return }
             // A picker change while a reconnect is in flight is a manual
             // override: the user gave up waiting for the unplugged device and
-            // chose another. Cancel the retry loop (it's polling for a uniqueID
+            // chose another. Cancel the retry loop (it's polling for a device
             // that may never return) so the normal start path below can drive
-            // the engine to the new device. The reconnect machinery's own
-            // `selectedDevice = fresh` assignment reuses the same uniqueID, so
-            // it's filtered out by the guard above and never reaches here —
-            // meaning anything that does reach here mid-reconnect is a user pick.
-            if self.reconnectDeviceID != nil || self.isReconnecting {
+            // the engine to the new device.
+            if self.reconnectIdentity != nil || self.isReconnecting {
                 self.cancelReconnect()
             }
             // Hot-swap the live pipeline. startCapture/startPreview both pick up
@@ -221,6 +222,7 @@ final class CaptureViewModel: ObservableObject {
             if let settings = self.settings, settings.rememberLastDevice {
                 settings.lastAudioDeviceUniqueID = newDevice?.uniqueID
             }
+            if self.isApplyingReconnectedDevice { return }
             self.engine.setAudioInputDevice(newDevice)
             self.stats.hasAudio = self.engine.hasAudioInput
             self.stats.audioHistory = []
@@ -429,7 +431,7 @@ final class CaptureViewModel: ObservableObject {
         devices.availableAudioDevices = DeviceDiscovery.findAudioDevices()
 
         // Don't change selection while waiting for a device to come back
-        if reconnectDeviceID == nil,
+        if reconnectIdentity == nil,
            devices.selectedDevice == nil || !devices.availableDevices.contains(where: { $0.uniqueID == devices.selectedDevice?.uniqueID }) {
             devices.selectedDevice = autoSelectDevice()
         }
@@ -484,8 +486,8 @@ final class CaptureViewModel: ObservableObject {
 
     /// Re-fetch an audio device by uniqueID. Same staleness problem as video,
     /// and the cause of the silent-after-reconnect bug.
-    private func freshAudioDevice(forID id: String) -> AVCaptureDevice? {
-        DeviceDiscovery.findAudioDevices().first(where: { $0.uniqueID == id })
+    private func freshAudioDevice(for identity: DeviceDiscovery.DeviceIdentity) -> AVCaptureDevice? {
+        DeviceDiscovery.resolve(identity, in: DeviceDiscovery.findAudioDevices())
     }
 
     /// Refresh `selectedAudioDevice` so it points at a freshly enumerated
@@ -821,11 +823,11 @@ final class CaptureViewModel: ObservableObject {
         // this we'd keep using the stale AVCaptureDevice ref and silently lose
         // audio after replug.
         if wasOurAudioDevice {
-            reconnectAudioDeviceID = device.uniqueID
+            reconnectAudioIdentity = DeviceDiscovery.DeviceIdentity(device)
         }
 
         if wasOurVideoDevice {
-            beginReconnect(forVideoID: device.uniqueID)
+            beginReconnect(for: DeviceDiscovery.DeviceIdentity(device))
         } else if wasOurAudioDevice {
             // Audio-only device disappeared (separate from video). If we're
             // still capturing video, drop the audio output cleanly so we don't
@@ -837,9 +839,9 @@ final class CaptureViewModel: ObservableObject {
             // Start the reconnect machinery anchored on the video device if any
             // — otherwise the next AVCaptureDeviceWasConnected for the audio
             // half can be handled by attemptReconnect via the polling loop.
-            if let videoID = devices.selectedDevice?.uniqueID,
-               reconnectDeviceID == nil {
-                beginReconnect(forVideoID: videoID)
+            if let video = devices.selectedDevice,
+               reconnectIdentity == nil {
+                beginReconnect(for: DeviceDiscovery.DeviceIdentity(video))
             }
         } else {
             devices.availableDevices = DeviceDiscovery.findCaptureDevices()
@@ -850,28 +852,28 @@ final class CaptureViewModel: ObservableObject {
     /// Abandon an in-flight reconnect (device never returned, or the user
     /// switched to a different source). Clears the retry state and the
     /// disconnected overlay so the normal start path can take over. Any pending
-    /// `attemptReconnect` closure self-cancels via its `reconnectDeviceID`
+    /// `attemptReconnect` closure self-cancels via its `reconnectIdentity`
     /// guard once this nils the ID out. Does NOT touch the replay buffer.
     private func cancelReconnect() {
-        reconnectDeviceID = nil
-        reconnectAudioDeviceID = nil
+        reconnectIdentity = nil
+        reconnectAudioIdentity = nil
         isReconnecting = false
         wasCapturingAtDisconnect = false
         devices.deviceDisconnected = false
     }
 
     /// Tear down the live pipeline and start the reconnect retry loop. Idempotent.
-    private func beginReconnect(forVideoID videoID: String) {
+    private func beginReconnect(for video: DeviceDiscovery.DeviceIdentity) {
         // If audio belongs to the same physical device (Cam Link etc.), record its
         // uniqueID so we can re-resolve it on reconnect even if its disconnect
         // notification hasn't fired yet.
-        if reconnectAudioDeviceID == nil,
-           let audioID = devices.selectedAudioDevice?.uniqueID {
-            reconnectAudioDeviceID = audioID
+        if reconnectAudioIdentity == nil,
+           let audio = devices.selectedAudioDevice {
+            reconnectAudioIdentity = DeviceDiscovery.DeviceIdentity(audio)
         }
 
         wasCapturingAtDisconnect = recording.isCapturing
-        reconnectDeviceID = videoID
+        reconnectIdentity = video
 
         // Tear the pipeline down completely. The replay buffer is NOT cleared,
         // so already-captured frames survive for a manual save.
@@ -891,7 +893,7 @@ final class CaptureViewModel: ObservableObject {
         // missed entirely when audio+video halves race). The internal retry
         // loop polls every 0.5s until the device shows up.
         if !isReconnecting {
-            attemptReconnect(deviceID: videoID, delay: 0.3)
+            attemptReconnect(target: video, delay: 0.3)
         }
     }
 
@@ -901,23 +903,23 @@ final class CaptureViewModel: ObservableObject {
         // While reconnecting, the retry loop is already polling — nothing to do.
         if isReconnecting { return }
 
-        if reconnectDeviceID != nil {
+        if let target = reconnectIdentity {
             // Reconnect state set but loop not running (shouldn't happen with the
             // immediate-start in beginReconnect, but be defensive).
-            attemptReconnect(deviceID: reconnectDeviceID!, delay: 0.0)
+            attemptReconnect(target: target, delay: 0.0)
         } else {
             refreshDevices()
         }
     }
 
-    private func attemptReconnect(deviceID: String, delay: Double) {
+    private func attemptReconnect(target: DeviceDiscovery.DeviceIdentity, delay: Double) {
         isReconnecting = true
         recording.statusMessage = "Reconnecting..."
 
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             // Bail if the user cancelled / switched devices / stopped capture
-            guard self.reconnectDeviceID == deviceID else {
+            guard self.reconnectIdentity == target else {
                 self.isReconnecting = false
                 return
             }
@@ -927,15 +929,15 @@ final class CaptureViewModel: ObservableObject {
             self.devices.availableDevices = DeviceDiscovery.findCaptureDevices()
             self.devices.availableAudioDevices = DeviceDiscovery.findAudioDevices()
 
-            guard let fresh = self.devices.availableDevices.first(where: { $0.uniqueID == deviceID }) else {
+            guard let fresh = DeviceDiscovery.resolve(target, in: self.devices.availableDevices) else {
                 // Device not enumerable yet — keep polling.
-                self.attemptReconnect(deviceID: deviceID, delay: 0.5)
+                self.attemptReconnect(target: target, delay: 0.5)
                 return
             }
 
-            // selectedDevice's didSet skips when uniqueID matches, which is what
-            // we want — no preview-restart side effect during reconnect.
+            self.isApplyingReconnectedDevice = true
             self.devices.selectedDevice = fresh
+            self.isApplyingReconnectedDevice = false
 
             do {
                 if self.wasCapturingAtDisconnect {
@@ -947,7 +949,7 @@ final class CaptureViewModel: ObservableObject {
                     try self.engine.startPreview(with: fresh)
                     self.recording.isPreviewing = true
                 }
-                self.reconnectDeviceID = nil
+                self.reconnectIdentity = nil
                 self.isReconnecting = false
                 self.devices.deviceDisconnected = false
                 self.recording.errorMessage = nil
@@ -966,7 +968,7 @@ final class CaptureViewModel: ObservableObject {
                 print("[GUI] Reconnected successfully (audio: \(self.stats.hasAudio ? "yes" : "no"))")
             } catch {
                 print("[GUI] Reconnect attempt failed: \(error) — retrying")
-                self.attemptReconnect(deviceID: deviceID, delay: 0.5)
+                self.attemptReconnect(target: target, delay: 0.5)
             }
         }
     }
@@ -975,30 +977,32 @@ final class CaptureViewModel: ObservableObject {
     /// re-attach it. Falls back to `selectedAudioDevice`'s uniqueID for setups
     /// where audio was selected but never disconnected.
     private func reattachAudioAfterReconnect() {
-        let targetID = reconnectAudioDeviceID ?? devices.selectedAudioDevice?.uniqueID
-        guard let targetID else {
+        guard let target = reconnectAudioIdentity
+                ?? devices.selectedAudioDevice.map(DeviceDiscovery.DeviceIdentity.init) else {
             stats.hasAudio = false
             return
         }
 
-        if let fresh = freshAudioDevice(forID: targetID) {
+        if let fresh = freshAudioDevice(for: target) {
             // Update the stored ref so it points at the fresh instance. didSet
             // skips re-firing because uniqueID is unchanged — we drive the
             // engine call explicitly below.
             if fresh !== devices.selectedAudioDevice {
+                isApplyingReconnectedDevice = true
                 devices.selectedAudioDevice = fresh
+                isApplyingReconnectedDevice = false
             }
             let ok = engine.setAudioInputDevice(fresh)
             stats.hasAudio = ok && engine.hasAudioInput
             if !ok {
                 print("[GUI] Audio re-attach failed — device may still be settling")
             }
-            reconnectAudioDeviceID = nil
+            reconnectAudioIdentity = nil
         } else {
             // Audio device not enumerable yet. Don't lose the ID — leave it set
             // so the user can retry, and report no audio for now.
             stats.hasAudio = false
-            print("[GUI] Audio device \(targetID) not yet available post-reconnect")
+            print("[GUI] Audio device \(target.uniqueID) not yet available post-reconnect")
         }
     }
 
@@ -1023,7 +1027,7 @@ final class CaptureViewModel: ObservableObject {
         recording.statusMessage = "Capture stalled — reconnecting..."
 
         guard let device = devices.selectedDevice else { return }
-        let deviceID = device.uniqueID
+        let identity = DeviceDiscovery.DeviceIdentity(device)
 
         // Stop and restart
         engine.stop()
@@ -1033,13 +1037,17 @@ final class CaptureViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
             self.refreshDevices()
-            if let match = self.devices.availableDevices.first(where: { $0.uniqueID == deviceID }) {
+            if let match = DeviceDiscovery.resolve(identity, in: self.devices.availableDevices) {
                 self.devices.selectedDevice = match
                 self.startCapture()
             } else {
                 // Device not found — enter reconnect wait mode
-                self.reconnectDeviceID = deviceID
-                self.recording.statusMessage = "Device lost — waiting to reconnect..."
+                self.wasCapturingAtDisconnect = true
+                self.reconnectIdentity = identity
+                self.devices.deviceDisconnected = true
+                if !self.isReconnecting {
+                    self.attemptReconnect(target: identity, delay: 0.5)
+                }
             }
         }
     }

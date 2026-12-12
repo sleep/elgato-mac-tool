@@ -24,6 +24,31 @@ public enum DeviceDiscovery {
         return discovery.devices
     }
 
+    /// Enough of a device to find it again after it is unplugged and replugged.
+    public struct DeviceIdentity: Equatable {
+        public let uniqueID: String
+        public let modelID: String
+        public let name: String
+
+        public init(_ device: AVCaptureDevice) {
+            uniqueID = device.uniqueID
+            modelID = device.modelID
+            name = device.localizedName
+        }
+    }
+
+    /// Find a previously seen device among `devices`. USB uniqueIDs embed the
+    /// port location, so a device replugged into a different port (or moved off
+    /// a hub) comes back with a new uniqueID; fall back to model + name, but only
+    /// when exactly one device matches so two identical cards are never swapped.
+    public static func resolve(_ identity: DeviceIdentity, in devices: [AVCaptureDevice]) -> AVCaptureDevice? {
+        if let exact = devices.first(where: { $0.uniqueID == identity.uniqueID }) {
+            return exact
+        }
+        let sameModel = devices.filter { $0.modelID == identity.modelID && $0.localizedName == identity.name }
+        return sameModel.count == 1 ? sameModel[0] : nil
+    }
+
     /// Brand keywords for known HDMI/UVC capture hardware we prefer to auto-select.
     public static let captureDeviceKeywords = [
         "elgato", "cam link", "hd60", "4k60", "game capture", "hagibis",
