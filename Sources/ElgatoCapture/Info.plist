@@ -4,5 +4,7 @@
 <dict>
     <key>NSCameraUsageDescription</key>
     <string>Elgato Capture needs camera access to capture video from your Elgato device.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Elgato Capture needs microphone access to capture audio from your capture device.</string>
 </dict>
 </plist>
